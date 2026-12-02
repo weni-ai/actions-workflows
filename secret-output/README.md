@@ -87,3 +87,5 @@ jobs:
 | `in` | String | Input data. |
 | `secret` | String | Secret to encrypt/decrypt data. Optional if cache is used. |
 | `log_level` | String | Log level used in action. Defaults to `INFO`. |
+
+[modeline]: # ( vim: set fenc=utf-8 spell spl=en: )

@@ -57,11 +57,16 @@ jobs:
 
           # Reusable workflow contract surface
           grep -q 'aws_credential_type:' .github/workflows/reusable-workflow.yaml
-          grep -q 'AWS_CREDENTIAL_TYPE:' .github/workflows/reusable-workflow.yaml
-          grep -q "github.repository_owner == 'vtex'" .github/workflows/reusable-workflow.yaml
+          grep -q 'AWS_CREDENTIAL_TYPE=' .github/workflows/reusable-workflow.yaml
+          grep -q 'id: resolve-credential-type' .github/workflows/reusable-workflow.yaml
+          # Org-owner default removed — presence-based resolution in setup
+          if grep -n "repository_owner == 'vtex'" .github/workflows/reusable-workflow.yaml; then
+            echo "org-owner aws_credential_type default must be removed"
+            exit 1
+          fi
           grep -q 'aws_role_arn:' .github/workflows/reusable-workflow.yaml
           grep -q 'aws_cognito_identity_pool_id:' .github/workflows/reusable-workflow.yaml
-          # Empty default for aws_credential_type (org-based resolve)
+          # Empty default for aws_credential_type (presence-based resolve in setup)
           grep -A4 'aws_credential_type:' .github/workflows/reusable-workflow.yaml | grep -q 'default: ""'
           grep -q 'COGNITO_IDENTITY_POOL_ID:' .github/workflows/reusable-workflow.yaml
           grep -q 'configure-aws-credentials@v6' .github/workflows/reusable-workflow.yaml
@@ -70,7 +75,9 @@ jobs:
           # Docs index links
           grep -q 'cognito-aws-auth/README.md' README.md
           grep -q 'secret-output/README.md' README.md
+          grep -q 'build-and-update' README.md
           test -f secret-output/README.md
+          test -f build-and-update/README.md
 
   live-cognito-identity:
     name: Live Cognito identity check (optional)

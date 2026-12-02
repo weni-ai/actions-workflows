@@ -60,6 +60,11 @@ on:
         required: false
         type: string
         default: ""
+      dry_run:
+        required: false
+        type: string
+        default: ""
+        description: "When true: still authenticate to AWS for SSM/setup, build and patch locally; do not push image or commit/push git changes"
       default_environment:
         required: false
         type: string
@@ -109,7 +114,7 @@ on:
         required: false
         type: string
         default: ""
-        description: "AWS auth mode: role or cognito. Empty = cognito when caller org is vtex, else role (weni-ai and others)"
+        description: "AWS auth mode: role or cognito. Empty = auto from ROLE_ARN / Cognito pool presence (setup)"
       aws_cognito_identity_pool_id:
         required: false
         type: string
@@ -157,10 +162,6 @@ on:
       DEVOPS_GITHUB_PERMANENT_TOKEN:
         required: false
 
-env:
-  # Resolved auth mode: explicit input wins; else vtex→cognito, otherwise role (incl. weni-ai)
-  AWS_CREDENTIAL_TYPE: ${{ inputs.aws_credential_type != '' && inputs.aws_credential_type || (github.repository_owner == 'vtex' && 'cognito' || 'role') }}
-
 jobs:
   setup:
     runs-on: ubuntu-latest
@@ -172,7 +173,53 @@ jobs:
       image_arch: ${{ steps.setup.outputs.image_arch }}
       build_args: ${{ steps.setup.outputs.build_args }}
       encoded_outputs: ${{ steps.encode-output.outputs.out }}
+      aws_credential_type: ${{ steps.resolve-credential-type.outputs.aws_credential_type }}
     steps:
+      - name: Resolve aws_credential_type
+        id: resolve-credential-type
+        env:
+          RAW_CREDENTIAL_TYPE: ${{ inputs.aws_credential_type }}
+          AWS_ROLE_ARN_INPUT: ${{ inputs.aws_role_arn }}
+          ROLE_ARN_SECRET: ${{ secrets.ROLE_ARN }}
+          POOL_INPUT: ${{ inputs.aws_cognito_identity_pool_id }}
+          POOL_SECRET: ${{ secrets.COGNITO_IDENTITY_POOL_ID }}
+          POOL_VAR: ${{ vars.COGNITO_IDENTITY_POOL_ID }}
+        run: |
+          set -euo pipefail
+          ROLE_PRESENT=false
+          if [ -n "${AWS_ROLE_ARN_INPUT}" ] || [ -n "${ROLE_ARN_SECRET}" ]; then
+            ROLE_PRESENT=true
+          fi
+          POOL_PRESENT=false
+          if [ -n "${POOL_INPUT}" ] || [ -n "${POOL_SECRET}" ] || [ -n "${POOL_VAR}" ]; then
+            POOL_PRESENT=true
+          fi
+
+          if [ -n "${RAW_CREDENTIAL_TYPE}" ]; then
+            case "${RAW_CREDENTIAL_TYPE}" in
+              role|cognito)
+                EFFECTIVE="${RAW_CREDENTIAL_TYPE}"
+                ;;
+              *)
+                echo "Invalid aws_credential_type='${RAW_CREDENTIAL_TYPE}'. Allowed: role, cognito, or empty"
+                exit 1
+                ;;
+            esac
+            echo "aws_credential_type explicit='${EFFECTIVE}'"
+          elif [ "${ROLE_PRESENT}" = "true" ] && [ "${POOL_PRESENT}" = "true" ]; then
+            EFFECTIVE=cognito
+            echo "aws_credential_type unset; resolved cognito (ROLE_ARN and Cognito pool present)"
+          elif [ "${ROLE_PRESENT}" = "true" ]; then
+            EFFECTIVE=role
+            echo "aws_credential_type unset; resolved role (ROLE_ARN present)"
+          else
+            echo "Cannot resolve aws_credential_type: provide aws_credential_type=role|cognito, or ROLE_ARN (secret/input), optionally with Cognito pool id for cognito"
+            exit 1
+          fi
+
+          echo "aws_credential_type=${EFFECTIVE}" >> "${GITHUB_OUTPUT}"
+          echo "AWS_CREDENTIAL_TYPE=${EFFECTIVE}" >> "${GITHUB_ENV}"
+
       - name: Configure AWS Credentials from secret
         uses: aws-actions/configure-aws-credentials@v6
         if: >-
@@ -201,26 +248,9 @@ jobs:
           role-to-assume: ${{ inputs.aws_role_arn }}
           aws-region: ${{ inputs.aws_region }}
 
-      - name: Validate aws_credential_type
-        env:
-          RAW_CREDENTIAL_TYPE: ${{ inputs.aws_credential_type }}
-          EFFECTIVE_CREDENTIAL_TYPE: ${{ env.AWS_CREDENTIAL_TYPE }}
-          REPO_OWNER: ${{ github.repository_owner }}
-        run: |
-          case "${EFFECTIVE_CREDENTIAL_TYPE}" in
-            role|cognito) ;;
-            *)
-              echo "Invalid aws_credential_type='${RAW_CREDENTIAL_TYPE}' (resolved='${EFFECTIVE_CREDENTIAL_TYPE}'). Allowed: role, cognito, or empty"
-              exit 1
-              ;;
-          esac
-          if [ -z "${RAW_CREDENTIAL_TYPE}" ]; then
-            echo "aws_credential_type unset; resolved '${EFFECTIVE_CREDENTIAL_TYPE}' from repository_owner='${REPO_OWNER}'"
-          fi
-
       - name: Configure AWS Credentials via Cognito
         if: env.AWS_CREDENTIAL_TYPE == 'cognito'
-        uses: weni-ai/actions-workflows/cognito-aws-auth@feature/cognito-auth
+        uses: weni-ai/actions-workflows/cognito-aws-auth@main
         with:
           cognito-identity-pool-id: ${{ inputs.aws_cognito_identity_pool_id }}
           cognito-identity-pool-id-secret: ${{ secrets.COGNITO_IDENTITY_POOL_ID }}
@@ -233,6 +263,7 @@ jobs:
       - name: Set outputs
         id: set-outputs
         run: |
+          set -euo pipefail
           ROLE_ARN=$(
             if [ "${{ inputs.aws_role_arn }}" ] ; then
               cat<<<"${{ inputs.aws_role_arn }}"
@@ -420,6 +451,8 @@ jobs:
   build_and_push:
     needs:
       - setup
+    env:
+      AWS_CREDENTIAL_TYPE: ${{ needs.setup.outputs.aws_credential_type }}
     strategy:
       fail-fast: false
       matrix:
@@ -459,7 +492,7 @@ jobs:
 
       - name: Configure AWS Credentials via Cognito
         if: env.AWS_CREDENTIAL_TYPE == 'cognito'
-        uses: weni-ai/actions-workflows/cognito-aws-auth@feature/cognito-auth
+        uses: weni-ai/actions-workflows/cognito-aws-auth@main
         with:
           cognito-identity-pool-id: ${{ inputs.aws_cognito_identity_pool_id }}
           cognito-identity-pool-id-secret: ${{ secrets.COGNITO_IDENTITY_POOL_ID }}
@@ -549,7 +582,7 @@ jobs:
           github.event_name != 'pull_request' &&
           env.AWS_CREDENTIAL_TYPE == 'cognito' &&
           steps.decode.outputs.ROLE_ARN != ''
-        uses: weni-ai/actions-workflows/cognito-aws-auth@feature/cognito-auth
+        uses: weni-ai/actions-workflows/cognito-aws-auth@main
         with:
           cognito-identity-pool-id: ${{ inputs.aws_cognito_identity_pool_id }}
           cognito-identity-pool-id-secret: ${{ secrets.COGNITO_IDENTITY_POOL_ID }}
@@ -562,13 +595,13 @@ jobs:
       - name: Login to Registry with aws role
         continue-on-error: true
         uses: docker/login-action@v3
-        if: github.event_name != 'pull_request' && steps.decode.outputs.ROLE_ARN != '' && steps.decode.outputs.REGISTRY_USERNAME == ''
+        if: inputs.dry_run != 'true' && github.event_name != 'pull_request' && steps.decode.outputs.ROLE_ARN != '' && steps.decode.outputs.REGISTRY_USERNAME == ''
         with:
           registry: ${{ steps.decode.outputs.REGISTRY_URL }}
 
       - name: Login to Registry with login and password
         uses: docker/login-action@v3
-        if: github.event_name != 'pull_request' && steps.decode.outputs.REGISTRY_USERNAME != ''
+        if: inputs.dry_run != 'true' && github.event_name != 'pull_request' && steps.decode.outputs.REGISTRY_USERNAME != ''
         with:
           registry: ${{ steps.decode.outputs.REGISTRY_URL }}
           username: ${{ steps.decode.outputs.REGISTRY_USERNAME }}
@@ -648,15 +681,16 @@ jobs:
           annotations: ${{ steps.meta.outputs.annotations }}
           labels: ${{ steps.meta.outputs.labels }}
           platforms: ${{ matrix.platform }}
-          outputs: type=image,name=${{ steps.decode.outputs.IMAGE_URL }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: |
-            type=registry,ref=${{ steps.decode.outputs.IMAGE_URL }}:buildcache-${{ env.PLATFORM_PAIR }}
+          # Normal: push by digest. Dry-run: load locally, no registry export.
+          outputs: ${{ inputs.dry_run == 'true' && 'type=docker' || format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', steps.decode.outputs.IMAGE_URL) }}
+          tags: ${{ inputs.dry_run == 'true' && format('{0}:{1}-dry-run', steps.decode.outputs.IMAGE_URL, steps.meta.outputs.version) || '' }}
+          cache-from: ${{ inputs.dry_run != 'true' && format('type=registry,ref={0}:buildcache-{1}', steps.decode.outputs.IMAGE_URL, env.PLATFORM_PAIR) || '' }}
+          cache-to: ${{ inputs.dry_run != 'true' && format('type=registry,ref={0}:buildcache-{1},mode=max', steps.decode.outputs.IMAGE_URL, env.PLATFORM_PAIR) || '' }}
 #            type=gha,scope=${{ inputs.target_application }}-${{ env.PLATFORM_PAIR }}
-          cache-to: |
-            type=registry,ref=${{ steps.decode.outputs.IMAGE_URL }}:buildcache-${{ env.PLATFORM_PAIR }},mode=max
 #            type=gha,mode=max,scope=${{ inputs.target_application }}-${{ env.PLATFORM_PAIR }}
 
       - name: Export digest and push tag
+        if: inputs.dry_run != 'true'
         env:
           SOURCE_IMAGE: "${{ steps.decode.outputs.IMAGE_URL }}@${{ steps.build.outputs.digest }}"
           TARGET_IMAGE: "${{ steps.decode.outputs.IMAGE_URL }}:${{ steps.meta.outputs.version }}-${{ env.PLATFORM_PAIR }}"
@@ -672,6 +706,7 @@ jobs:
           docker push "${{ env.TARGET_IMAGE }}"
 
       - name: Upload digest
+        if: inputs.dry_run != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ needs.setup.outputs.digests_prefix }}-${{ steps.meta.outputs.version }}-${{ env.PLATFORM_PAIR }}
@@ -680,10 +715,13 @@ jobs:
           retention-days: 1
 
   merge:
+    if: inputs.dry_run != 'true'
     runs-on: ubuntu-latest
     needs:
       - setup
       - build_and_push
+    env:
+      AWS_CREDENTIAL_TYPE: ${{ needs.setup.outputs.aws_credential_type }}
     steps:
       - name: Configure AWS Credentials from secret
         uses: aws-actions/configure-aws-credentials@v6
@@ -716,7 +754,7 @@ jobs:
 
       - name: Configure AWS Credentials via Cognito
         if: env.AWS_CREDENTIAL_TYPE == 'cognito'
-        uses: weni-ai/actions-workflows/cognito-aws-auth@feature/cognito-auth
+        uses: weni-ai/actions-workflows/cognito-aws-auth@main
         with:
           cognito-identity-pool-id: ${{ inputs.aws_cognito_identity_pool_id }}
           cognito-identity-pool-id-secret: ${{ secrets.COGNITO_IDENTITY_POOL_ID }}
@@ -808,7 +846,7 @@ jobs:
           github.event_name != 'pull_request' &&
           env.AWS_CREDENTIAL_TYPE == 'cognito' &&
           steps.decode.outputs.ROLE_ARN != ''
-        uses: weni-ai/actions-workflows/cognito-aws-auth@feature/cognito-auth
+        uses: weni-ai/actions-workflows/cognito-aws-auth@main
         with:
           cognito-identity-pool-id: ${{ inputs.aws_cognito_identity_pool_id }}
           cognito-identity-pool-id-secret: ${{ secrets.COGNITO_IDENTITY_POOL_ID }}
@@ -820,13 +858,13 @@ jobs:
 
       - name: Login to Registry with role
         uses: docker/login-action@v3
-        if: github.event_name != 'pull_request' && steps.decode.outputs.ROLE_ARN != '' && steps.decode.outputs.REGISTRY_USERNAME == ''
+        if: inputs.dry_run != 'true' && github.event_name != 'pull_request' && steps.decode.outputs.ROLE_ARN != '' && steps.decode.outputs.REGISTRY_USERNAME == ''
         with:
           registry: ${{ steps.decode.outputs.REGISTRY_URL }}
 
       - name: Login to Registry with login and password
         uses: docker/login-action@v3
-        if: github.event_name != 'pull_request' && steps.decode.outputs.REGISTRY_USERNAME != ''
+        if: inputs.dry_run != 'true' && github.event_name != 'pull_request' && steps.decode.outputs.REGISTRY_USERNAME != ''
         with:
           registry: ${{ steps.decode.outputs.REGISTRY_URL }}
           username: ${{ steps.decode.outputs.REGISTRY_USERNAME }}
@@ -851,12 +889,19 @@ jobs:
           done
 
   deploy:
-    if: inputs.target_repository != ''
+    if: >-
+      always() &&
+      !cancelled() &&
+      inputs.target_repository != '' &&
+      needs.setup.result == 'success' &&
+      needs.build_and_push.result == 'success' &&
+      (inputs.dry_run == 'true' || needs.merge.result == 'success')
     env:
       DEPLOY_APPLICATION: ${{ inputs.target_application_directory_prefix }}${{ inputs.target_application }}
       DEPLOY_REPOSITORY: ${{ inputs.target_repository }}
       DEPLOY_PATCH_TARGET: ${{ inputs.target_patch_file }}
       DEPLOY_REPOSITORY_BRANCH: ${{ inputs.target_repository_branch }}
+      AWS_CREDENTIAL_TYPE: ${{ needs.setup.outputs.aws_credential_type }}
     needs:
       - setup
       - merge
@@ -895,7 +940,7 @@ jobs:
 
       - name: Configure AWS Credentials via Cognito
         if: env.AWS_CREDENTIAL_TYPE == 'cognito'
-        uses: weni-ai/actions-workflows/cognito-aws-auth@feature/cognito-auth
+        uses: weni-ai/actions-workflows/cognito-aws-auth@main
         with:
           cognito-identity-pool-id: ${{ inputs.aws_cognito_identity_pool_id }}
           cognito-identity-pool-id-secret: ${{ secrets.COGNITO_IDENTITY_POOL_ID }}
@@ -965,7 +1010,7 @@ jobs:
           github.event_name != 'pull_request' &&
           env.AWS_CREDENTIAL_TYPE == 'cognito' &&
           steps.decode.outputs.ROLE_ARN != ''
-        uses: weni-ai/actions-workflows/cognito-aws-auth@feature/cognito-auth
+        uses: weni-ai/actions-workflows/cognito-aws-auth@main
         with:
           cognito-identity-pool-id: ${{ inputs.aws_cognito_identity_pool_id }}
           cognito-identity-pool-id-secret: ${{ secrets.COGNITO_IDENTITY_POOL_ID }}
@@ -980,7 +1025,7 @@ jobs:
         with:
           ref: ${{ env.DEPLOY_REPOSITORY_BRANCH }}
           repository: ${{ env.DEPLOY_REPOSITORY }}
-          token: ${{ steps.decode.outputs.VCS_TOKEN }}
+          token: ${{ steps.decode.outputs.VCS_TOKEN != '' && steps.decode.outputs.VCS_TOKEN || github.token }}
           path: ./deploy-repository/
 
       - name: Update image on kubernetes manifests
@@ -1121,6 +1166,7 @@ jobs:
           done
 
       - name: Commit & Push changes
+        if: inputs.dry_run != 'true'
         uses: actions-js/push@master
         with:
           github_token: ${{ steps.decode.outputs.VCS_TOKEN }}
@@ -1128,5 +1174,33 @@ jobs:
           directory: ./deploy-repository/
           branch: ${{ env.DEPLOY_REPOSITORY_BRANCH }}
           message: "From ${{github.repository}}: ${{ github.workflow }}"
+
+      - name: Dry-run summarize local deploy changes
+        if: inputs.dry_run == 'true'
+        working-directory: ./deploy-repository/
+        run: |
+          set -euo pipefail
+          {
+            echo "### dry_run deploy changes (not committed)"
+            echo
+            echo "Repository: ${{ env.DEPLOY_REPOSITORY }}"
+            echo "Application path: ${{ env.DEPLOY_APPLICATION }}"
+            echo
+            git status --short || true
+            echo
+            git diff -- . || true
+          } | tee -a "${GITHUB_STEP_SUMMARY}"
+          mkdir -p "${{ runner.temp }}/dry-run-deploy"
+          cp -a "./${{ env.DEPLOY_APPLICATION }}" "${{ runner.temp }}/dry-run-deploy/" || true
+          git diff -- . > "${{ runner.temp }}/dry-run-deploy/changes.diff" || true
+
+      - name: Upload dry-run deploy artifact
+        if: inputs.dry_run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dry-run-deploy-${{ github.run_id }}
+          path: ${{ runner.temp }}/dry-run-deploy/
+          if-no-files-found: warn
+          retention-days: 5
 
 # vim: nu ts=2 fdm=indent et ft=yaml shiftwidth=2 softtabstop=2:
