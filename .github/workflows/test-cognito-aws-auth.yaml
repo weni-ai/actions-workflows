@@ -1,0 +1,126 @@
+name: Test cognito-aws-auth
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  hermetic-contract:
+    name: Hermetic cognito-aws-auth contract
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Assert action metadata
+        run: |
+          set -euo pipefail
+          test -f cognito-aws-auth/action.yml
+          test -f cognito-aws-auth/README.md
+
+          # Required / resolution inputs present
+          grep -q 'cognito-identity-pool-id:' cognito-aws-auth/action.yml
+          grep -q 'cognito-identity-pool-id-secret:' cognito-aws-auth/action.yml
+          grep -q 'cognito-identity-pool-id-var:' cognito-aws-auth/action.yml
+          grep -q 'Resolve Cognito pool id and validate inputs' cognito-aws-auth/action.yml
+          grep -q 'role-arn:' cognito-aws-auth/action.yml
+          # Workflow must not duplicate pool resolution steps
+          if grep -q 'id: cognito-pool' .github/workflows/reusable-workflow.yaml; then
+            echo "pool resolution should live in cognito-aws-auth, not reusable-workflow"
+            exit 1
+          fi
+
+          # Must call official Action at major v6
+          grep -q 'aws-actions/configure-aws-credentials@v6' cognito-aws-auth/action.yml
+
+          # Cognito token must not be declared as an action output
+          if grep -n '^outputs:' cognito-aws-auth/action.yml; then
+            echo "cognito-aws-auth must not declare outputs (especially Cognito tokens)"
+            exit 1
+          fi
+
+          # Cleanup / fork refusal present in action
+          grep -q 'Refuse fork pull requests' cognito-aws-auth/action.yml
+          grep -q 'Cleanup Cognito token file' cognito-aws-auth/action.yml
+          # Workflow must not duplicate Cognito fork refuse steps
+          if grep -q 'Refuse Cognito auth on fork pull request' .github/workflows/reusable-workflow.yaml; then
+            echo "Cognito fork refusal should live in cognito-aws-auth, not reusable-workflow"
+            exit 1
+          fi
+
+          # Reusable workflow contract surface
+          grep -q 'aws_credential_type:' .github/workflows/reusable-workflow.yaml
+          grep -q 'AWS_CREDENTIAL_TYPE:' .github/workflows/reusable-workflow.yaml
+          grep -q "github.repository_owner == 'vtex'" .github/workflows/reusable-workflow.yaml
+          grep -q 'aws_role_arn:' .github/workflows/reusable-workflow.yaml
+          grep -q 'aws_cognito_identity_pool_id:' .github/workflows/reusable-workflow.yaml
+          # Empty default for aws_credential_type (org-based resolve)
+          grep -A4 'aws_credential_type:' .github/workflows/reusable-workflow.yaml | grep -q 'default: ""'
+          grep -q 'COGNITO_IDENTITY_POOL_ID:' .github/workflows/reusable-workflow.yaml
+          grep -q 'configure-aws-credentials@v6' .github/workflows/reusable-workflow.yaml
+          ! grep -q 'configure-aws-credentials@v4' .github/workflows/reusable-workflow.yaml
+
+          # Docs index links
+          grep -q 'cognito-aws-auth/README.md' README.md
+          grep -q 'secret-output/README.md' README.md
+          test -f secret-output/README.md
+
+  live-cognito-identity:
+    name: Live Cognito identity check (optional)
+    runs-on: ubuntu-latest
+    needs:
+      - hermetic-contract
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Decide whether live Cognito check can run
+        id: gate
+        env:
+          FROM_SECRET: ${{ secrets.COGNITO_IDENTITY_POOL_ID }}
+          FROM_VARS: ${{ vars.COGNITO_IDENTITY_POOL_ID }}
+          ROLE_ARN: ${{ secrets.ROLE_ARN }}
+        run: |
+          set -euo pipefail
+          POOL_ID=""
+          if [ -n "${FROM_SECRET}" ]; then
+            POOL_ID="${FROM_SECRET}"
+          elif [ -n "${FROM_VARS}" ]; then
+            POOL_ID="${FROM_VARS}"
+          fi
+          if [ -z "${POOL_ID}" ] || [ -z "${ROLE_ARN}" ]; then
+            echo "Live Cognito check skipped (need pool id via secret/vars and ROLE_ARN secret)"
+            echo "skip=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          echo "skip=false" >> "${GITHUB_OUTPUT}"
+          echo "pool_id=${POOL_ID}" >> "${GITHUB_OUTPUT}"
+
+      - name: Authenticate with Cognito
+        if: steps.gate.outputs.skip != 'true'
+        uses: ./cognito-aws-auth
+        with:
+          cognito-identity-pool-id: ${{ steps.gate.outputs.pool_id }}
+          cognito-identity-pool-id-secret: ${{ secrets.COGNITO_IDENTITY_POOL_ID }}
+          cognito-identity-pool-id-var: ${{ vars.COGNITO_IDENTITY_POOL_ID }}
+          role-arn: ${{ secrets.ROLE_ARN }}
+          aws-region: us-east-1
+          debug: 'true'
+
+      - name: STS GetCallerIdentity (non-mutating)
+        if: steps.gate.outputs.skip != 'true'
+        run: aws sts get-caller-identity
+
+# vim: nu ts=2 fdm=indent et ft=yaml shiftwidth=2 softtabstop=2:
