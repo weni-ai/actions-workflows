@@ -116,11 +116,11 @@ Fixtures live under [`test/`](./test/) (`Dockerfile`, sample caller, `deploy/app
 | `aws_credential_type` | String | AWS auth mode: `role`, `cognito`, or empty. Empty auto-resolves in setup: ROLE_ARN + Cognito pool → `cognito`; ROLE_ARN only → `role`. Invalid values fail. Cognito uses [`cognito-aws-auth`](../cognito-aws-auth/README.md). |
 | `aws_region` | String | AWS region. Default `us-east-1`. |
 | `aws_role_arn` | String | IAM role ARN to assume; overrides `secrets.ROLE_ARN` when non-empty. |
-| `aws_ssm_encode_secret` | String | SSM parameter for encode secret. Default `/cloud/encode-secret`. |
-| `aws_ssm_registry_password` | String | SSM parameter for registry password. Default `/cloud/registry/PASSWORD`. |
-| `aws_ssm_registry_url` | String | SSM parameter for registry URL. Default `/cloud/registry/URL`. |
-| `aws_ssm_registry_username` | String | SSM parameter for registry username. Default `""`. |
-| `aws_ssm_vcs_token` | String | SSM parameter for VCS token. Default `/cloud/github/TOKEN`. |
+| `aws_ssm_encode_secret` | String | SSM parameter for encode secret. Default `/cloud/encode-secret`. Fetched only when needed and no input/secret override; empty path disables fetch. Needed-read failure soft-fails to empty with a non-sensitive warning. |
+| `aws_ssm_registry_password` | String | SSM parameter for registry password. Default `/cloud/registry/PASSWORD` (path retained). Fetched only when username/password registry login would apply (`image_registry_username`, `REGISTRY_USERNAME`, or non-empty `aws_ssm_registry_username`); skipped for role-based registry login. Soft-fail on needed-read failure. |
+| `aws_ssm_registry_url` | String | SSM parameter for registry URL. Default `/cloud/registry/URL`. Fetched only when needed and no `image_registry_url` / `REGISTRY_ECR` override. Soft-fail on needed-read failure. |
+| `aws_ssm_registry_username` | String | SSM parameter for registry username. Default `""` (empty = never SSM-fetch username). Soft-fail on needed-read failure. |
+| `aws_ssm_vcs_token` | String | SSM parameter for VCS token. Default `/cloud/github/TOKEN`. Fetched only when needed and no `DEVOPS_GITHUB_PERMANENT_TOKEN`. Soft-fail on needed-read failure. |
 | `build_args` | String | Extra Docker build-args (e.g. `--build-arg foo=bar`). |
 | `build_context` | String | Docker build context directory. Default `.`. |
 | `debug` | String | If `true`, enable debug messages. |
@@ -160,6 +160,22 @@ Fixtures live under [`test/`](./test/) (`Dockerfile`, sample caller, `deploy/app
 ## Cognito mode
 
 Set `aws_credential_type: cognito`, or leave empty when both ROLE_ARN and a Cognito pool id (input, secret, or `vars.COGNITO_IDENTITY_POOL_ID`) are present. See [`cognito-aws-auth/README.md`](../cognito-aws-auth/README.md).
+
+## Secret-store (SSM) fetch rules
+
+- Defaults for SSM path inputs are unchanged (including `/cloud/registry/PASSWORD`).
+- Setup fetches a parameter only when the equivalent non-dry-run path would use it and no explicit input/secret override is set (`dry_run` does not shrink that need set).
+- Registry password is not retrieved when username/password registry login would not apply.
+- If a needed SSM read fails, the value becomes empty, a warning logs the parameter name and reason class only (`AccessDenied` / `ParameterNotFound` / `other`), and setup continues (secret values are never logged).
+
+## Trusted AWS probes (CI)
+
+`.github/workflows/test-reusable-workflow.yaml` runs allow/deny probes only on trusted events (same-repo PR, default-branch push, `workflow_dispatch`), never on fork PRs:
+
+- Credential mode mirrors this workflow: Cognito when `ROLE_ARN` and Cognito pool (secret or var) are present; otherwise role OIDC when `ROLE_ARN` only.
+- Cognito mode requires both ROLE_ARN and pool; if auth fails after the gate passes, the probe job fails (no soft-skip).
+- Missing required config → probes skip without failing the suite.
+- Deny probe expects AccessDenied / ParameterNotFound on `/cloud/github/FORBIDDEN_PROBE`; unexpected success fails the job.
 
 ## Related
 

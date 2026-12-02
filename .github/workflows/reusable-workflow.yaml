@@ -264,6 +264,31 @@ jobs:
         id: set-outputs
         run: |
           set -euo pipefail
+          # ssm need-gate / SSM soft-fail helpers (never log secret values)
+          ssm_get_soft() {
+            local name="$1"
+            local err rc reason val
+            err=$(mktemp)
+            set +e
+            val=$(aws ssm get-parameter --with-decryption --name "${name}" --query Parameter.Value --output text 2>"${err}")
+            rc=$?
+            set -e
+            if [ "${rc}" -eq 0 ]; then
+              rm -f "${err}"
+              printf '%s\n' "${val}"
+              return 0
+            fi
+            reason=other
+            if grep -Eqi 'AccessDenied|not authorized' "${err}"; then
+              reason=AccessDenied
+            elif grep -Eqi 'ParameterNotFound' "${err}"; then
+              reason=ParameterNotFound
+            fi
+            rm -f "${err}"
+            echo "::warning::SSM soft-fail: could not read parameter ${name} (reason=${reason})" >&2
+            printf '\n'
+          }
+
           ROLE_ARN=$(
             if [ "${{ inputs.aws_role_arn }}" ] ; then
               cat<<<"${{ inputs.aws_role_arn }}"
@@ -271,57 +296,63 @@ jobs:
               cat<<<"${{ secrets.ROLE_ARN }}"
             fi
           )
+
+          # ssm need-gate: encode secret needed for setup encode path
           ENCODE_SECRET=$(
             if [ "${{ inputs.encode_secret }}" ] ; then
               cat<<<"${{ inputs.encode_secret }}"
             elif [ "${ROLE_ARN}" -a "${{ inputs.aws_ssm_encode_secret }}" ] ; then
-              aws ssm get-parameter --with-decryption \
-                --name "${{ inputs.aws_ssm_encode_secret }}" \
-                | jq -r .Parameter.Value
-            elif [ "${{ secrets.ENCODE_SECRET }}" ] ; then
-              cat<<<"${{ secrets.ENCODE_SECRET }}"
+              ssm_get_soft "${{ inputs.aws_ssm_encode_secret }}"
             fi
           )
+          if [ -z "${ENCODE_SECRET:-}" ] && [ "${{ secrets.ENCODE_SECRET }}" ] ; then
+            ENCODE_SECRET=$(cat<<<"${{ secrets.ENCODE_SECRET }}")
+          fi
+
+          # ssm need-gate: VCS token needed for deploy/checkout
           VCS_TOKEN=$(
             if [ "${{ secrets.DEVOPS_GITHUB_PERMANENT_TOKEN }}" ] ; then
               cat<<<"${{ secrets.DEVOPS_GITHUB_PERMANENT_TOKEN }}"
             elif [ "${ROLE_ARN}" -a "${{ inputs.aws_ssm_vcs_token }}" ] ; then
-              aws ssm get-parameter --with-decryption \
-                --name "${{ inputs.aws_ssm_vcs_token }}" \
-                | jq -r .Parameter.Value
+              ssm_get_soft "${{ inputs.aws_ssm_vcs_token }}"
             fi
           )
+
+          # ssm need-gate: registry username only when path configured (username/password login)
           REGISTRY_USERNAME=$(
             if [ "${{ inputs.image_registry_username }}" ] ; then
               cat<<<"${{ inputs.image_registry_username }}"
             elif [ "${ROLE_ARN}" -a "${{ inputs.aws_ssm_registry_username }}" ] ; then
-              aws ssm get-parameter --with-decryption \
-                --name "${{ inputs.aws_ssm_registry_username }}" \
-                | jq -r .Parameter.Value
+              ssm_get_soft "${{ inputs.aws_ssm_registry_username }}"
             elif [ "${{ secrets.REGISTRY_USERNAME }}" ] ; then
               cat<<<"${{ secrets.REGISTRY_USERNAME }}"
             fi
           )
+
+          # password-gated-on-username: fetch default /cloud/registry/PASSWORD only when
+          # username/password registry login would apply (equivalent non-dry-run need set)
+          PASSWORD_NEEDED=false
+          if [ "${{ inputs.image_registry_username }}" ] || [ "${{ secrets.REGISTRY_USERNAME }}" ] || [ "${{ inputs.aws_ssm_registry_username }}" ] ; then
+            PASSWORD_NEEDED=true
+          fi
           REGISTRY_PASSWORD=$(
             if [ "${{ inputs.image_registry_password }}" ] ; then
               cat<<<"${{ inputs.image_registry_password }}"
-            elif [ "${ROLE_ARN}" -a "${{ inputs.aws_ssm_registry_password }}" ] ; then
-              aws ssm get-parameter --with-decryption \
-                --name "${{ inputs.aws_ssm_registry_password }}" \
-                | jq -r .Parameter.Value
+            elif [ "${PASSWORD_NEEDED}" = "true" ] && [ "${ROLE_ARN}" -a "${{ inputs.aws_ssm_registry_password }}" ] ; then
+              ssm_get_soft "${{ inputs.aws_ssm_registry_password }}"
             elif [ "${{ secrets.REGISTRY_TOKEN }}" ] ; then
               cat<<<"${{ secrets.REGISTRY_TOKEN }}"
             fi
           )
+
+          # ssm need-gate: registry URL when no input/secret override
           REGISTRY_URL=$(
             if [ "${{ inputs.image_registry_url }}" ] ; then
               cat<<<"${{ inputs.image_registry_url }}"
             elif [ "${{ secrets.REGISTRY_ECR }}" ] ; then
               cat<<<"${{ secrets.REGISTRY_ECR }}"
             elif [ "${ROLE_ARN}" -a "${{ inputs.aws_ssm_registry_url }}" ] ; then
-              aws ssm get-parameter --with-decryption \
-                --name "${{ inputs.aws_ssm_registry_url }}" \
-                | jq -r .Parameter.Value
+              ssm_get_soft "${{ inputs.aws_ssm_registry_url }}"
             fi
           )
           IMAGE_URL="${REGISTRY_URL}/${{ inputs.image_repository }}"
@@ -505,6 +536,31 @@ jobs:
       - name: Set outputs
         id: set-outputs
         run: |
+          set -euo pipefail
+          # ssm need-gate / SSM soft-fail for encode secret (never log secret values)
+          ssm_get_soft() {
+            local name="$1"
+            local err rc reason val
+            err=$(mktemp)
+            set +e
+            val=$(aws ssm get-parameter --with-decryption --name "${name}" --query Parameter.Value --output text 2>"${err}")
+            rc=$?
+            set -e
+            if [ "${rc}" -eq 0 ]; then
+              rm -f "${err}"
+              printf '%s\n' "${val}"
+              return 0
+            fi
+            reason=other
+            if grep -Eqi 'AccessDenied|not authorized' "${err}"; then
+              reason=AccessDenied
+            elif grep -Eqi 'ParameterNotFound' "${err}"; then
+              reason=ParameterNotFound
+            fi
+            rm -f "${err}"
+            echo "::warning::SSM soft-fail: could not read parameter ${name} (reason=${reason})" >&2
+            printf '\n'
+          }
           ROLE_ARN=$(
             if [ "${{ inputs.aws_role_arn }}" ] ; then
               cat<<<"${{ inputs.aws_role_arn }}"
@@ -516,13 +572,12 @@ jobs:
             if [ "${{ inputs.encode_secret }}" ] ; then
               cat<<<"${{ inputs.encode_secret }}"
             elif [ "${ROLE_ARN}" -a "${{ inputs.aws_ssm_encode_secret }}" ] ; then
-              aws ssm get-parameter --with-decryption \
-                --name "${{ inputs.aws_ssm_encode_secret }}" \
-                | jq -r .Parameter.Value
-            elif [ "${{ secrets.ENCODE_SECRET }}" ] ; then
-              cat<<<"${{ secrets.ENCODE_SECRET }}"
+              ssm_get_soft "${{ inputs.aws_ssm_encode_secret }}"
             fi
           )
+          if [ -z "${ENCODE_SECRET:-}" ] && [ "${{ secrets.ENCODE_SECRET }}" ] ; then
+            ENCODE_SECRET=$(cat<<<"${{ secrets.ENCODE_SECRET }}")
+          fi
           echo "::add-mask::${ROLE_ARN}"
           echo "::add-mask::${ENCODE_SECRET}"
           {
@@ -767,6 +822,31 @@ jobs:
       - name: Set outputs
         id: set-outputs
         run: |
+          set -euo pipefail
+          # ssm need-gate / SSM soft-fail for encode secret (never log secret values)
+          ssm_get_soft() {
+            local name="$1"
+            local err rc reason val
+            err=$(mktemp)
+            set +e
+            val=$(aws ssm get-parameter --with-decryption --name "${name}" --query Parameter.Value --output text 2>"${err}")
+            rc=$?
+            set -e
+            if [ "${rc}" -eq 0 ]; then
+              rm -f "${err}"
+              printf '%s\n' "${val}"
+              return 0
+            fi
+            reason=other
+            if grep -Eqi 'AccessDenied|not authorized' "${err}"; then
+              reason=AccessDenied
+            elif grep -Eqi 'ParameterNotFound' "${err}"; then
+              reason=ParameterNotFound
+            fi
+            rm -f "${err}"
+            echo "::warning::SSM soft-fail: could not read parameter ${name} (reason=${reason})" >&2
+            printf '\n'
+          }
           ROLE_ARN=$(
             if [ "${{ inputs.aws_role_arn }}" ] ; then
               cat<<<"${{ inputs.aws_role_arn }}"
@@ -778,13 +858,12 @@ jobs:
             if [ "${{ inputs.encode_secret }}" ] ; then
               cat<<<"${{ inputs.encode_secret }}"
             elif [ "${ROLE_ARN}" -a "${{ inputs.aws_ssm_encode_secret }}" ] ; then
-              aws ssm get-parameter --with-decryption \
-                --name "${{ inputs.aws_ssm_encode_secret }}" \
-                | jq -r .Parameter.Value
-            elif [ "${{ secrets.ENCODE_SECRET }}" ] ; then
-              cat<<<"${{ secrets.ENCODE_SECRET }}"
+              ssm_get_soft "${{ inputs.aws_ssm_encode_secret }}"
             fi
           )
+          if [ -z "${ENCODE_SECRET:-}" ] && [ "${{ secrets.ENCODE_SECRET }}" ] ; then
+            ENCODE_SECRET=$(cat<<<"${{ secrets.ENCODE_SECRET }}")
+          fi
           echo "::add-mask::${ROLE_ARN}"
           echo "::add-mask::${ENCODE_SECRET}"
           {
@@ -953,6 +1032,31 @@ jobs:
       - name: Set outputs
         id: set-outputs
         run: |
+          set -euo pipefail
+          # ssm need-gate / SSM soft-fail for encode secret (never log secret values)
+          ssm_get_soft() {
+            local name="$1"
+            local err rc reason val
+            err=$(mktemp)
+            set +e
+            val=$(aws ssm get-parameter --with-decryption --name "${name}" --query Parameter.Value --output text 2>"${err}")
+            rc=$?
+            set -e
+            if [ "${rc}" -eq 0 ]; then
+              rm -f "${err}"
+              printf '%s\n' "${val}"
+              return 0
+            fi
+            reason=other
+            if grep -Eqi 'AccessDenied|not authorized' "${err}"; then
+              reason=AccessDenied
+            elif grep -Eqi 'ParameterNotFound' "${err}"; then
+              reason=ParameterNotFound
+            fi
+            rm -f "${err}"
+            echo "::warning::SSM soft-fail: could not read parameter ${name} (reason=${reason})" >&2
+            printf '\n'
+          }
           ROLE_ARN=$(
             if [ "${{ inputs.aws_role_arn }}" ] ; then
               cat<<<"${{ inputs.aws_role_arn }}"
@@ -964,13 +1068,12 @@ jobs:
             if [ "${{ inputs.encode_secret }}" ] ; then
               cat<<<"${{ inputs.encode_secret }}"
             elif [ "${ROLE_ARN}" -a "${{ inputs.aws_ssm_encode_secret }}" ] ; then
-              aws ssm get-parameter --with-decryption \
-                --name "${{ inputs.aws_ssm_encode_secret }}" \
-                | jq -r .Parameter.Value
-            elif [ "${{ secrets.ENCODE_SECRET }}" ] ; then
-              cat<<<"${{ secrets.ENCODE_SECRET }}"
+              ssm_get_soft "${{ inputs.aws_ssm_encode_secret }}"
             fi
           )
+          if [ -z "${ENCODE_SECRET:-}" ] && [ "${{ secrets.ENCODE_SECRET }}" ] ; then
+            ENCODE_SECRET=$(cat<<<"${{ secrets.ENCODE_SECRET }}")
+          fi
           echo "::add-mask::${ROLE_ARN}"
           echo "::add-mask::${ENCODE_SECRET}"
           {
