@@ -5,17 +5,19 @@ on:
   pull_request:
   workflow_dispatch:
 
-permissions:
-  contents: read
-  id-token: write
+permissions: {}
 
 jobs:
   hermetic-contract:
     name: Hermetic cognito-aws-auth contract
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Check out
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Assert action metadata
         run: |
@@ -75,9 +77,14 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       - hermetic-contract
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Check out
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Decide whether live Cognito check can run
         id: gate
