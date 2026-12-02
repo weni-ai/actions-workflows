@@ -1,0 +1,28 @@
+# Sample consumer workflow for the build-and-update package (documentation / dry-run).
+# Callable path remains .github/workflows/reusable-workflow.yaml (rename deferred).
+name: Build, push and deploy (sample)
+
+on:
+  push:
+    tags:
+      - '*.*.*-develop'
+      - '*.*.*-staging'
+      - '*.*.*'
+
+jobs:
+  call-workflow:
+    uses: weni-ai/actions-workflows/.github/workflows/reusable-workflow.yaml@main
+    with:
+      dry_run: 'true'
+      deploy_type: 'kubernetes'
+      image_repository: 'build-and-update-dry-run'
+      dockerfile: 'build-and-update/test/Dockerfile'
+      build_context: 'build-and-update/test'
+      target_repository: 'weni-ai/actions-workflows'
+      target_application_directory_prefix: 'build-and-update/test/deploy/'
+      target_application: 'app'
+      image_tags: |
+        type=raw,value=0.0.1-dryrun
+      image_arch: |
+        [{"platform":"linux/amd64","runner":"ubuntu-latest"}]
+    secrets: inherit

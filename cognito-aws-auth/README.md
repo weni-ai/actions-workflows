@@ -70,3 +70,5 @@ jobs:
 The reusable workflow passes input / secret / vars into this action; resolution stays inside `cognito-aws-auth`.
 
 Default `aws_credential_type` is empty: caller org `vtex` resolves to `cognito`, `weni-ai` (and other orgs) to `role` (direct OIDC assume-role via `configure-aws-credentials@v6`).
+
+[modeline]: # ( vim: set fenc=utf-8 spell spl=en: )
