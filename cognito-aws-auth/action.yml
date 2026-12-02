@@ -1,0 +1,231 @@
+name: 'Cognito AWS Auth'
+description: 'Exchange GitHub OIDC for Cognito Identity Pool credentials and assume an IAM role via configure-aws-credentials.'
+
+inputs:
+  cognito-identity-pool-id:
+    required: false
+    default: ''
+    description: 'Cognito Identity Pool ID (region:uuid). Highest precedence.'
+  cognito-identity-pool-id-secret:
+    required: false
+    default: ''
+    description: 'Fallback pool id (e.g. pass secrets.COGNITO_IDENTITY_POOL_ID)'
+  cognito-identity-pool-id-var:
+    required: false
+    default: ''
+    description: 'Fallback pool id (e.g. pass vars.COGNITO_IDENTITY_POOL_ID)'
+  role-arn:
+    required: true
+    description: 'IAM role ARN trusting the Cognito Identity Pool (classic flow)'
+  aws-region:
+    required: false
+    default: 'us-east-1'
+    description: 'AWS region for Cognito and STS'
+  role-session-name:
+    required: false
+    default: ''
+    description: 'Role session name (defaults to github.run_id when empty)'
+  debug:
+    required: false
+    default: 'false'
+    description: 'When true, emit non-secret Cognito auth diagnostics'
+
+runs:
+  using: composite
+  steps:
+    - name: Refuse fork pull requests
+      if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == true
+      shell: bash
+      run: |
+        echo "Refusing AWS Cognito authentication on pull requests from forks"
+        exit 1
+
+    - name: Resolve Cognito pool id and validate inputs
+      id: resolve
+      shell: bash
+      env:
+        FROM_INPUT: ${{ inputs.cognito-identity-pool-id }}
+        FROM_SECRET: ${{ inputs.cognito-identity-pool-id-secret }}
+        FROM_VAR: ${{ inputs.cognito-identity-pool-id-var }}
+        ROLE_ARN: ${{ inputs.role-arn }}
+        AWS_REGION: ${{ inputs.aws-region }}
+        DEBUG: ${{ inputs.debug }}
+      run: |
+        set -euo pipefail
+        POOL_ID=""
+        SOURCE=""
+        if [ -n "${FROM_INPUT}" ]; then
+          POOL_ID="${FROM_INPUT}"
+          SOURCE=input
+        elif [ -n "${FROM_SECRET}" ]; then
+          POOL_ID="${FROM_SECRET}"
+          SOURCE=secret
+        elif [ -n "${FROM_VAR}" ]; then
+          POOL_ID="${FROM_VAR}"
+          SOURCE=vars
+        fi
+        if [ -z "${POOL_ID}" ]; then
+          echo "Cognito pool id is required via cognito-identity-pool-id, cognito-identity-pool-id-secret, or cognito-identity-pool-id-var"
+          exit 1
+        fi
+        if [ -z "${ROLE_ARN}" ]; then
+          echo "role-arn is required"
+          exit 1
+        fi
+        if ! echo "${POOL_ID}" | grep -Eq '^[a-z]{2}-[a-z]+-[0-9]:[0-9a-fA-F-]+$'; then
+          echo "cognito-identity-pool-id format looks invalid"
+          exit 1
+        fi
+        if ! echo "${ROLE_ARN}" | grep -Eq '^arn:aws:iam::[0-9]{12}:role/.+'; then
+          echo "role-arn must be an IAM role ARN"
+          exit 1
+        fi
+        if [ -z "${AWS_REGION}" ]; then
+          echo "aws-region is required"
+          exit 1
+        fi
+        echo "pool_id=${POOL_ID}" >> "${GITHUB_OUTPUT}"
+        echo "source=${SOURCE}" >> "${GITHUB_OUTPUT}"
+        if [ "${DEBUG}" = "true" ]; then
+          echo "Resolved Cognito pool id from source=${SOURCE}"
+        fi
+
+    - name: Debug Cognito auth context
+      if: inputs.debug == 'true'
+      shell: bash
+      env:
+        POOL_ID: ${{ steps.resolve.outputs.pool_id }}
+        POOL_SOURCE: ${{ steps.resolve.outputs.source }}
+        ROLE_ARN: ${{ inputs.role-arn }}
+        AWS_REGION: ${{ inputs.aws-region }}
+      run: |
+        set -euo pipefail
+        ACCOUNT_ID="$(echo "${ROLE_ARN}" | sed -n 's/^arn:aws:iam::\([0-9]\{12\}\):role\/.*$/\1/p')"
+        ROLE_NAME="${ROLE_ARN##*/}"
+        {
+          echo "### Cognito AWS Auth debug"
+          echo "- pool_id_present: true"
+          echo "- pool_id_source: ${POOL_SOURCE}"
+          echo "- pool_id_prefix: ${POOL_ID%%:*}"
+          echo "- aws_region: ${AWS_REGION}"
+          echo "- role_account_id: ${ACCOUNT_ID}"
+          echo "- role_name: ${ROLE_NAME}"
+          echo "- auth_flow: classic"
+          echo "- event_name: ${GITHUB_EVENT_NAME}"
+        } | tee -a "${GITHUB_STEP_SUMMARY}"
+
+    - name: Exchange GitHub OIDC for Cognito token
+      id: cognito-exchange
+      shell: bash
+      env:
+        POOL_ID: ${{ steps.resolve.outputs.pool_id }}
+        ROLE_ARN: ${{ inputs.role-arn }}
+        AWS_REGION: ${{ inputs.aws-region }}
+        DEBUG: ${{ inputs.debug }}
+      run: |
+        set -euo pipefail
+        GITHUB_OIDC_FILE="${RUNNER_TEMP}/gha-oidc-cognito.jwt"
+        COGNITO_TOKEN_FILE="${RUNNER_TEMP}/cognito-oidc.jwt"
+        cleanup_partial() {
+          rm -f "${GITHUB_OIDC_FILE}" || true
+        }
+        trap cleanup_partial EXIT
+
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+          echo "GitHub OIDC token request environment is not available (id-token: write required)"
+          exit 1
+        fi
+
+        ACCOUNT_ID="$(echo "${ROLE_ARN}" | sed -n 's/^arn:aws:iam::\([0-9]\{12\}\):role\/.*$/\1/p')"
+        if [ -z "${ACCOUNT_ID}" ]; then
+          echo "Could not derive AWS account id from role-arn"
+          exit 1
+        fi
+
+        umask 077
+        GITHUB_OIDC="$(curl -fsSL \
+          -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+          -H "Accept: application/json; api-version=2.0" \
+          -H "Content-Type: application/json" \
+          "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=cognito-identity.amazonaws.com" \
+          | jq -r '.value')"
+        if [ -z "${GITHUB_OIDC}" ] || [ "${GITHUB_OIDC}" = "null" ]; then
+          echo "Failed to obtain GitHub OIDC token for Cognito audience"
+          exit 1
+        fi
+        echo "::add-mask::${GITHUB_OIDC}"
+        printf '%s' "${GITHUB_OIDC}" > "${GITHUB_OIDC_FILE}"
+
+        if [ "${DEBUG}" = "true" ]; then
+          echo "Cognito exchange: calling GetId"
+        fi
+
+        IDENTITY_ID="$(aws cognito-identity get-id \
+          --region "${AWS_REGION}" \
+          --account-id "${ACCOUNT_ID}" \
+          --identity-pool-id "${POOL_ID}" \
+          --logins "token.actions.githubusercontent.com=${GITHUB_OIDC}" \
+          --query 'IdentityId' \
+          --output text)"
+        if [ -z "${IDENTITY_ID}" ] || [ "${IDENTITY_ID}" = "None" ]; then
+          echo "Cognito GetId did not return an IdentityId"
+          exit 1
+        fi
+
+        if [ "${DEBUG}" = "true" ]; then
+          echo "Cognito exchange: GetId ok (identity id present)"
+          echo "Cognito exchange: calling GetOpenIdToken"
+        fi
+
+        COGNITO_TOKEN="$(aws cognito-identity get-open-id-token \
+          --region "${AWS_REGION}" \
+          --identity-id "${IDENTITY_ID}" \
+          --logins "token.actions.githubusercontent.com=${GITHUB_OIDC}" \
+          --query 'Token' \
+          --output text)"
+        if [ -z "${COGNITO_TOKEN}" ] || [ "${COGNITO_TOKEN}" = "None" ]; then
+          echo "Cognito GetOpenIdToken did not return a token"
+          exit 1
+        fi
+        echo "::add-mask::${COGNITO_TOKEN}"
+        printf '%s' "${COGNITO_TOKEN}" > "${COGNITO_TOKEN_FILE}"
+        rm -f "${GITHUB_OIDC_FILE}"
+        trap - EXIT
+
+        echo "token_file=${COGNITO_TOKEN_FILE}" >> "${GITHUB_OUTPUT}"
+        if [ "${DEBUG}" = "true" ]; then
+          echo "Cognito exchange: GetOpenIdToken ok; token file written under RUNNER_TEMP"
+        fi
+
+    - name: Resolve role session name
+      id: session
+      shell: bash
+      env:
+        ROLE_SESSION_NAME: ${{ inputs.role-session-name }}
+        RUN_ID: ${{ github.run_id }}
+      run: |
+        if [ -n "${ROLE_SESSION_NAME}" ]; then
+          echo "name=${ROLE_SESSION_NAME}" >> "${GITHUB_OUTPUT}"
+        else
+          echo "name=${RUN_ID}" >> "${GITHUB_OUTPUT}"
+        fi
+
+    - name: Configure AWS Credentials via Cognito token
+      uses: aws-actions/configure-aws-credentials@v6
+      with:
+        role-to-assume: ${{ inputs.role-arn }}
+        web-identity-token-file: ${{ steps.cognito-exchange.outputs.token_file }}
+        aws-region: ${{ inputs.aws-region }}
+        role-session-name: ${{ steps.session.outputs.name }}
+
+    - name: Cleanup Cognito token file
+      if: always()
+      shell: bash
+      run: |
+        rm -f \
+          "${{ steps.cognito-exchange.outputs.token_file }}" \
+          "${RUNNER_TEMP}/gha-oidc-cognito.jwt" \
+          "${RUNNER_TEMP}/cognito-oidc.jwt" \
+          || true
+
+# vim: nu ts=2 fdm=indent et ft=yaml shiftwidth=2 softtabstop=2:

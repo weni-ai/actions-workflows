@@ -120,6 +120,8 @@ jobs:
 |--------------------|-------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `aws_ssm_name` | String | Optional. Parameter name to retrieve VCS token |
 | `aws_region` | String | Default to `us-east-1` |
+| `aws_credential_type` | String | AWS auth mode: `role`, `cognito`, or empty. Empty defaults by caller org: `vtex` → `cognito`, `weni-ai` (and others) → `role`. Cognito uses [`cognito-aws-auth`](./cognito-aws-auth/README.md). |
+| `aws_cognito_identity_pool_id` | String | Cognito Identity Pool ID when `aws_credential_type=cognito`. Optional if secret/vars provide it. Default `""`. |
 | `build_args` | String | Build arguments for docker build command. (e.g., `--build-arg foo=bar`) |
 | `build_context` | String | Directory used to build context of image |
 | `debug` | String | If `true`, enable debug messages |
@@ -147,101 +149,18 @@ jobs:
 |--------------------|-----------------------------------------------------------------------|
 | `DEVOPS_GITHUB_PERMANENT_TOKEN` | Optional. Token used to pull `input.target_repository`   |
 | `ROLE_ARN` | Preferred. Assumed role used to AWS. Used for push to ECR and something more. |
+| `COGNITO_IDENTITY_POOL_ID` | Optional. Cognito Identity Pool ID when `aws_credential_type=cognito` (after input, before `vars.COGNITO_IDENTITY_POOL_ID`). |
 | `REGISTRY_ECR` | Registry URL. |
 | `REGISTRY_TOKEN` | Optional. Registry token/password |
 | `REGISTRY_USERNAME` | Optional. Registry username |
 
-## weni-ai/actions-workflows/secret-output
+### Cognito mode
 
-This gitHub action encrypts or decrypts input data using a provided secret, allowing secure transmission between jobs. It accepts an operation type (encode/decode), input data, and an optional secret for encryption/decryption. The encrypted result is returned as the output.
+Use `aws_credential_type: cognito`, or omit it from a `vtex/*` caller (empty defaults to Cognito for that org). Provide a pool id via input, secret, or `vars.COGNITO_IDENTITY_POOL_ID`. See [`cognito-aws-auth/README.md`](./cognito-aws-auth/README.md) for the action contract and security notes (pool id is not a credential; IAM trust controls access; fork PRs are refused).
 
-This is to solve the problem with github erase output between jobs.
+## Composite actions
 
-### How It Works
-
-1. **Obfuscate a secret output**: Use gpg to create a obfuscated output how cannot read in the logs.
-2. **Pass encrypted output as job output**: Use the obfuscated output as a job output.
-3. **Decrypt job output and use in another job**: Use the obfustated output after decrypt.
-
-### Usage
-
-Include a workflow file in your repository. You can use a secret value in input.secret, but if you like to use secretless, you can remove this option(remember to cleanup in the end).
-
-Below is an example:
-
-```yaml
-on: [push]
-
-jobs:
-  setup:
-    runs-on: ubuntu-latest
-    name: A job to test action to encode secret output
-    outputs:
-      out: ${{ steps.encode.outputs.out }}
-    steps:
-      - name: Cache secret
-        uses: actions/cache@v4
-        with:
-          path: ${{ github.workspace }}/.cache_secret/.token
-          key: token-secret-output
-
-      - name: Encode secret
-        uses: weni-ai/actions-workflows/secret-output@main
-        id: encode
-        with:
-          in: "A LONG DEPLOY SECRETKEY GENERATE IN A STEP"
-
-  another_job:
-    runs-on: ubuntu-latest
-    name: Another job how use a secret
-    needs:
-      - setup
-    steps:
-      - name: Cache secret
-        uses: actions/cache@v4
-        with:
-          path: ${{ github.workspace }}/.cache_secret/.token
-          key: token-secret-output
-
-      - name: Decode
-        uses: weni-ai/actions-workflows/secret-output@main
-        id: decode
-        with:
-          op: decode
-          in: ${{ needs.setup.outputs.out }}"
-
-      - name: IF Output decode is equal
-        run: |
-          if [ "${{ steps.decode.outputs.out }}" != "AAAAAAAA" ] ; then
-            echo "Diff in output"
-            exit 1
-          fi
-
-  cleanup:
-    runs-on: ubuntu-latest
-    needs:
-      - another_job
-    steps:
-      - name: Cache secret
-        uses: actions/cache@v4
-        with:
-          path: ${{ github.workspace }}/.cache_secret/.token
-          key: token-secret-output
-      - name: Cleanup Step
-        if: always()
-        uses: weni-ai/actions-workflows/secret-output@main
-        id: decode
-
-# vim: nu ts=2 fdm=indent et ft=yaml shiftwidth=2 softtabstop=2:
-```
-
-### Inputs
-
-| Name               | Type        | Description                                                                                                                                                                       |
-|--------------------|-------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `op` | String | Type of operation, can be `cleanup`, `decode`, `toml-decode` or `encode`. Defaults to `encode`. |
-| `in` | String | Input data. |
-| `secret` | String | Secret to encrypt/decrypt data. Optional if cache is used. |
-| `log_level` | String | Log level used in action, default to INFO. |
+- [`cognito-aws-auth`](./cognito-aws-auth/README.md) — Cognito Identity Pool auth for GitHub Actions OIDC
+- [`secret-output`](./secret-output/README.md) — encrypt/decode sensitive cross-job outputs
 
 [modeline]: # ( vim: set fenc=utf-8 spell spl=en: )

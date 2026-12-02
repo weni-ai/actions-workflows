@@ -100,6 +100,21 @@ on:
         required: false
         type: string
         default: "us-east-1"
+      aws_role_arn:
+        required: false
+        type: string
+        default: ""
+        description: "IAM role ARN to assume; overrides secrets.ROLE_ARN when non-empty"
+      aws_credential_type:
+        required: false
+        type: string
+        default: ""
+        description: "AWS auth mode: role or cognito. Empty = cognito when caller org is vtex, else role (weni-ai and others)"
+      aws_cognito_identity_pool_id:
+        required: false
+        type: string
+        default: ""
+        description: "Cognito Identity Pool ID; overrides secret/vars when non-empty"
       aws_ssm_vcs_token:
         required: false
         type: string
@@ -131,6 +146,8 @@ on:
     secrets:
       ROLE_ARN:
         required: false
+      COGNITO_IDENTITY_POOL_ID:
+        required: false
       REGISTRY_ECR:
         required: false
       REGISTRY_USERNAME:
@@ -139,6 +156,10 @@ on:
         required: false
       DEVOPS_GITHUB_PERMANENT_TOKEN:
         required: false
+
+env:
+  # Resolved auth mode: explicit input wins; else vtex→cognito, otherwise role (incl. weni-ai)
+  AWS_CREDENTIAL_TYPE: ${{ inputs.aws_credential_type != '' && inputs.aws_credential_type || (github.repository_owner == 'vtex' && 'cognito' || 'role') }}
 
 jobs:
   setup:
@@ -153,8 +174,11 @@ jobs:
       encoded_outputs: ${{ steps.encode-output.outputs.out }}
     steps:
       - name: Configure AWS Credentials from secret
-        uses: aws-actions/configure-aws-credentials@v4
-        if: env.role_arn != ''
+        uses: aws-actions/configure-aws-credentials@v6
+        if: >-
+          env.role_arn != '' &&
+          env.AWS_CREDENTIAL_TYPE != 'cognito' &&
+          !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)
         env:
           role_arn: ${{ secrets.ROLE_ARN }}
         with:
@@ -164,8 +188,11 @@ jobs:
           aws-region: ${{ inputs.aws_region }}
 
       - name: Configure AWS Credentials from input
-        uses: aws-actions/configure-aws-credentials@v4
-        if: inputs.aws_role_arn != ''
+        uses: aws-actions/configure-aws-credentials@v6
+        if: >-
+          inputs.aws_role_arn != '' &&
+          env.AWS_CREDENTIAL_TYPE != 'cognito' &&
+          !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)
         env:
           use_role: ${{ inputs.aws_role_arn }}
         with:
@@ -173,6 +200,35 @@ jobs:
           role-session-name: ${{ github.run_id }}
           role-to-assume: ${{ inputs.aws_role_arn }}
           aws-region: ${{ inputs.aws_region }}
+
+      - name: Validate aws_credential_type
+        env:
+          RAW_CREDENTIAL_TYPE: ${{ inputs.aws_credential_type }}
+          EFFECTIVE_CREDENTIAL_TYPE: ${{ env.AWS_CREDENTIAL_TYPE }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          case "${EFFECTIVE_CREDENTIAL_TYPE}" in
+            role|cognito) ;;
+            *)
+              echo "Invalid aws_credential_type='${RAW_CREDENTIAL_TYPE}' (resolved='${EFFECTIVE_CREDENTIAL_TYPE}'). Allowed: role, cognito, or empty"
+              exit 1
+              ;;
+          esac
+          if [ -z "${RAW_CREDENTIAL_TYPE}" ]; then
+            echo "aws_credential_type unset; resolved '${EFFECTIVE_CREDENTIAL_TYPE}' from repository_owner='${REPO_OWNER}'"
+          fi
+
+      - name: Configure AWS Credentials via Cognito
+        if: env.AWS_CREDENTIAL_TYPE == 'cognito'
+        uses: weni-ai/actions-workflows/cognito-aws-auth@feature/cognito-auth
+        with:
+          cognito-identity-pool-id: ${{ inputs.aws_cognito_identity_pool_id }}
+          cognito-identity-pool-id-secret: ${{ secrets.COGNITO_IDENTITY_POOL_ID }}
+          cognito-identity-pool-id-var: ${{ vars.COGNITO_IDENTITY_POOL_ID }}
+          role-arn: ${{ inputs.aws_role_arn != '' && inputs.aws_role_arn || secrets.ROLE_ARN }}
+          aws-region: ${{ inputs.aws_region }}
+          role-session-name: ${{ github.run_id }}
+          debug: ${{ inputs.debug }}
 
       - name: Set outputs
         id: set-outputs
@@ -373,8 +429,11 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
     steps:
       - name: Configure AWS Credentials from secret
-        uses: aws-actions/configure-aws-credentials@v4
-        if: env.role_arn != ''
+        uses: aws-actions/configure-aws-credentials@v6
+        if: >-
+          env.role_arn != '' &&
+          env.AWS_CREDENTIAL_TYPE != 'cognito' &&
+          !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)
         env:
           role_arn: ${{ secrets.ROLE_ARN }}
         with:
@@ -384,8 +443,11 @@ jobs:
           aws-region: ${{ inputs.aws_region }}
 
       - name: Configure AWS Credentials from input
-        uses: aws-actions/configure-aws-credentials@v4
-        if: inputs.aws_role_arn != ''
+        uses: aws-actions/configure-aws-credentials@v6
+        if: >-
+          inputs.aws_role_arn != '' &&
+          env.AWS_CREDENTIAL_TYPE != 'cognito' &&
+          !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)
         env:
           use_role: ${{ inputs.aws_role_arn }}
         with:
@@ -393,6 +455,19 @@ jobs:
           role-session-name: ${{ github.run_id }}
           role-to-assume: ${{ inputs.aws_role_arn }}
           aws-region: ${{ inputs.aws_region }}
+
+
+      - name: Configure AWS Credentials via Cognito
+        if: env.AWS_CREDENTIAL_TYPE == 'cognito'
+        uses: weni-ai/actions-workflows/cognito-aws-auth@feature/cognito-auth
+        with:
+          cognito-identity-pool-id: ${{ inputs.aws_cognito_identity_pool_id }}
+          cognito-identity-pool-id-secret: ${{ secrets.COGNITO_IDENTITY_POOL_ID }}
+          cognito-identity-pool-id-var: ${{ vars.COGNITO_IDENTITY_POOL_ID }}
+          role-arn: ${{ inputs.aws_role_arn != '' && inputs.aws_role_arn || secrets.ROLE_ARN }}
+          aws-region: ${{ inputs.aws_region }}
+          role-session-name: ${{ github.run_id }}
+          debug: ${{ inputs.debug }}
 
       - name: Set outputs
         id: set-outputs
@@ -458,13 +533,31 @@ jobs:
             prefix=${{ inputs.image_tag_prefix }},onlatest=${{ inputs.image_tag_prefix_onlatest }}
 
       - name: Configure AWS Credentials from role arn
-        uses: aws-actions/configure-aws-credentials@v4
-        if: github.event_name != 'pull_request' && steps.decode.outputs.ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@v6
+        if: >-
+          github.event_name != 'pull_request' &&
+          steps.decode.outputs.ROLE_ARN != '' &&
+          env.AWS_CREDENTIAL_TYPE != 'cognito'
         with:
           audience: sts.amazonaws.com
           role-session-name: ${{ github.run_id }}
           role-to-assume: ${{ steps.decode.outputs.ROLE_ARN }}
           aws-region: ${{ inputs.aws_region }}
+
+      - name: Configure AWS Credentials via Cognito
+        if: >-
+          github.event_name != 'pull_request' &&
+          env.AWS_CREDENTIAL_TYPE == 'cognito' &&
+          steps.decode.outputs.ROLE_ARN != ''
+        uses: weni-ai/actions-workflows/cognito-aws-auth@feature/cognito-auth
+        with:
+          cognito-identity-pool-id: ${{ inputs.aws_cognito_identity_pool_id }}
+          cognito-identity-pool-id-secret: ${{ secrets.COGNITO_IDENTITY_POOL_ID }}
+          cognito-identity-pool-id-var: ${{ vars.COGNITO_IDENTITY_POOL_ID }}
+          role-arn: ${{ steps.decode.outputs.ROLE_ARN }}
+          aws-region: ${{ inputs.aws_region }}
+          role-session-name: ${{ github.run_id }}
+          debug: ${{ inputs.debug }}
 
       - name: Login to Registry with aws role
         continue-on-error: true
@@ -593,8 +686,11 @@ jobs:
       - build_and_push
     steps:
       - name: Configure AWS Credentials from secret
-        uses: aws-actions/configure-aws-credentials@v4
-        if: env.role_arn != ''
+        uses: aws-actions/configure-aws-credentials@v6
+        if: >-
+          env.role_arn != '' &&
+          env.AWS_CREDENTIAL_TYPE != 'cognito' &&
+          !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)
         env:
           role_arn: ${{ secrets.ROLE_ARN }}
         with:
@@ -604,8 +700,11 @@ jobs:
           aws-region: ${{ inputs.aws_region }}
 
       - name: Configure AWS Credentials from input
-        uses: aws-actions/configure-aws-credentials@v4
-        if: inputs.aws_role_arn != ''
+        uses: aws-actions/configure-aws-credentials@v6
+        if: >-
+          inputs.aws_role_arn != '' &&
+          env.AWS_CREDENTIAL_TYPE != 'cognito' &&
+          !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)
         env:
           use_role: ${{ inputs.aws_role_arn }}
         with:
@@ -613,6 +712,19 @@ jobs:
           role-session-name: ${{ github.run_id }}
           role-to-assume: ${{ inputs.aws_role_arn }}
           aws-region: ${{ inputs.aws_region }}
+
+
+      - name: Configure AWS Credentials via Cognito
+        if: env.AWS_CREDENTIAL_TYPE == 'cognito'
+        uses: weni-ai/actions-workflows/cognito-aws-auth@feature/cognito-auth
+        with:
+          cognito-identity-pool-id: ${{ inputs.aws_cognito_identity_pool_id }}
+          cognito-identity-pool-id-secret: ${{ secrets.COGNITO_IDENTITY_POOL_ID }}
+          cognito-identity-pool-id-var: ${{ vars.COGNITO_IDENTITY_POOL_ID }}
+          role-arn: ${{ inputs.aws_role_arn != '' && inputs.aws_role_arn || secrets.ROLE_ARN }}
+          aws-region: ${{ inputs.aws_region }}
+          role-session-name: ${{ github.run_id }}
+          debug: ${{ inputs.debug }}
 
       - name: Set outputs
         id: set-outputs
@@ -680,13 +792,31 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        if: github.event_name != 'pull_request' && steps.decode.outputs.ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@v6
+        if: >-
+          github.event_name != 'pull_request' &&
+          steps.decode.outputs.ROLE_ARN != '' &&
+          env.AWS_CREDENTIAL_TYPE != 'cognito'
         with:
           audience: sts.amazonaws.com
           role-session-name: ${{ github.run_id }}
           role-to-assume: ${{ steps.decode.outputs.ROLE_ARN }}
           aws-region: ${{ inputs.aws_region }}
+
+      - name: Configure AWS Credentials via Cognito
+        if: >-
+          github.event_name != 'pull_request' &&
+          env.AWS_CREDENTIAL_TYPE == 'cognito' &&
+          steps.decode.outputs.ROLE_ARN != ''
+        uses: weni-ai/actions-workflows/cognito-aws-auth@feature/cognito-auth
+        with:
+          cognito-identity-pool-id: ${{ inputs.aws_cognito_identity_pool_id }}
+          cognito-identity-pool-id-secret: ${{ secrets.COGNITO_IDENTITY_POOL_ID }}
+          cognito-identity-pool-id-var: ${{ vars.COGNITO_IDENTITY_POOL_ID }}
+          role-arn: ${{ steps.decode.outputs.ROLE_ARN }}
+          aws-region: ${{ inputs.aws_region }}
+          role-session-name: ${{ github.run_id }}
+          debug: ${{ inputs.debug }}
 
       - name: Login to Registry with role
         uses: docker/login-action@v3
@@ -735,8 +865,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Configure AWS Credentials from secret
-        uses: aws-actions/configure-aws-credentials@v4
-        if: env.role_arn != ''
+        uses: aws-actions/configure-aws-credentials@v6
+        if: >-
+          env.role_arn != '' &&
+          env.AWS_CREDENTIAL_TYPE != 'cognito' &&
+          !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)
         env:
           role_arn: ${{ secrets.ROLE_ARN }}
         with:
@@ -746,8 +879,11 @@ jobs:
           aws-region: ${{ inputs.aws_region }}
 
       - name: Configure AWS Credentials from input
-        uses: aws-actions/configure-aws-credentials@v4
-        if: inputs.aws_role_arn != ''
+        uses: aws-actions/configure-aws-credentials@v6
+        if: >-
+          inputs.aws_role_arn != '' &&
+          env.AWS_CREDENTIAL_TYPE != 'cognito' &&
+          !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork)
         env:
           use_role: ${{ inputs.aws_role_arn }}
         with:
@@ -755,6 +891,19 @@ jobs:
           role-session-name: ${{ github.run_id }}
           role-to-assume: ${{ inputs.aws_role_arn }}
           aws-region: ${{ inputs.aws_region }}
+
+
+      - name: Configure AWS Credentials via Cognito
+        if: env.AWS_CREDENTIAL_TYPE == 'cognito'
+        uses: weni-ai/actions-workflows/cognito-aws-auth@feature/cognito-auth
+        with:
+          cognito-identity-pool-id: ${{ inputs.aws_cognito_identity_pool_id }}
+          cognito-identity-pool-id-secret: ${{ secrets.COGNITO_IDENTITY_POOL_ID }}
+          cognito-identity-pool-id-var: ${{ vars.COGNITO_IDENTITY_POOL_ID }}
+          role-arn: ${{ inputs.aws_role_arn != '' && inputs.aws_role_arn || secrets.ROLE_ARN }}
+          aws-region: ${{ inputs.aws_region }}
+          role-session-name: ${{ github.run_id }}
+          debug: ${{ inputs.debug }}
 
       - name: Set outputs
         id: set-outputs
@@ -800,13 +949,31 @@ jobs:
           in: "${{ needs.setup.outputs.encoded_outputs }}"
 
       - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        if: github.event_name != 'pull_request' && steps.decode.outputs.ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@v6
+        if: >-
+          github.event_name != 'pull_request' &&
+          steps.decode.outputs.ROLE_ARN != '' &&
+          env.AWS_CREDENTIAL_TYPE != 'cognito'
         with:
           audience: sts.amazonaws.com
           role-session-name: ${{ github.run_id }}
           role-to-assume: ${{ steps.decode.outputs.ROLE_ARN }}
           aws-region: ${{ inputs.aws_region }}
+
+      - name: Configure AWS Credentials via Cognito
+        if: >-
+          github.event_name != 'pull_request' &&
+          env.AWS_CREDENTIAL_TYPE == 'cognito' &&
+          steps.decode.outputs.ROLE_ARN != ''
+        uses: weni-ai/actions-workflows/cognito-aws-auth@feature/cognito-auth
+        with:
+          cognito-identity-pool-id: ${{ inputs.aws_cognito_identity_pool_id }}
+          cognito-identity-pool-id-secret: ${{ secrets.COGNITO_IDENTITY_POOL_ID }}
+          cognito-identity-pool-id-var: ${{ vars.COGNITO_IDENTITY_POOL_ID }}
+          role-arn: ${{ steps.decode.outputs.ROLE_ARN }}
+          aws-region: ${{ inputs.aws_region }}
+          role-session-name: ${{ github.run_id }}
+          debug: ${{ inputs.debug }}
 
       - name: Check out deploy repository
         uses: actions/checkout@v3
