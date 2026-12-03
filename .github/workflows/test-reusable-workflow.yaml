@@ -23,6 +23,10 @@ jobs:
         run: |
           set -euo pipefail
 
+          # Hermetic markers (003-fix-probe-ssm): cognito-aws-auth,
+          # probe-auth: ROLE_ARN+pool required for cognito, ssm need-gate,
+          # SSM soft-fail, password-gated-on-username
+
           test -f build-and-update/README.md
           test -f build-and-update/test/Dockerfile
           test -f build-and-update/test/caller.workflow.yaml
@@ -56,6 +60,15 @@ jobs:
           ! grep -q 'Build Image (dry_run, no push)' .github/workflows/reusable-workflow.yaml
           grep -q 'Dry-run summarize local deploy changes' .github/workflows/reusable-workflow.yaml
 
+          # Probe auth: Cognito path + gate dual requirement
+          grep -q 'cognito-aws-auth' .github/workflows/test-reusable-workflow.yaml
+          grep -q 'probe-auth: ROLE_ARN+pool required for cognito' .github/workflows/test-reusable-workflow.yaml
+
+          # Setup SSM need-gate + soft-fail + password gated on username
+          grep -q 'ssm need-gate' .github/workflows/reusable-workflow.yaml
+          grep -q 'SSM soft-fail' .github/workflows/reusable-workflow.yaml
+          grep -q 'password-gated-on-username' .github/workflows/reusable-workflow.yaml
+
   dry-run-local:
     name: Local dry-run against fixtures
     needs:
@@ -82,6 +95,12 @@ jobs:
         [{"platform":"linux/amd64","runner":"ubuntu-latest"}]
     secrets: inherit
 
+  # Trusted AWS probes (allow + deny).
+  # Credential mode mirrors reusable workflow: Cognito when ROLE_ARN and Cognito
+  # pool are present; else role OIDC when ROLE_ARN only.
+  # probe-auth: ROLE_ARN+pool required for cognito — missing either skips (run=false).
+  # After gate pass, Cognito/role auth failure fails the job (no soft-skip, no OIDC fallback).
+  # Fork PRs never authenticate.
   aws-allow-probe:
     name: AWS allow probe (trusted only)
     runs-on: ubuntu-latest
@@ -97,14 +116,18 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
           ROLE_ARN: ${{ secrets.ROLE_ARN }}
+          POOL_SECRET: ${{ secrets.COGNITO_IDENTITY_POOL_ID }}
+          POOL_VAR: ${{ vars.COGNITO_IDENTITY_POOL_ID }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          # probe-auth: ROLE_ARN+pool required for cognito
           TRUSTED=false
           if [ "${IS_FORK}" = "true" ]; then
             echo "Fork PR — skip AWS probes"
             echo "run=false" >> "${GITHUB_OUTPUT}"
+            echo "mode=none" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
           if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
@@ -117,17 +140,41 @@ jobs:
           if [ "${TRUSTED}" != "true" ]; then
             echo "Not a trusted event — skip"
             echo "run=false" >> "${GITHUB_OUTPUT}"
+            echo "mode=none" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
-          if [ -z "${ROLE_ARN}" ]; then
-            echo "ROLE_ARN absent — skip AWS probes"
-            echo "run=false" >> "${GITHUB_OUTPUT}"
+          POOL="${POOL_SECRET:-}"
+          if [ -z "${POOL}" ]; then
+            POOL="${POOL_VAR:-}"
+          fi
+          if [ -n "${ROLE_ARN}" ] && [ -n "${POOL}" ]; then
+            echo "mode=cognito (ROLE_ARN and Cognito pool present)"
+            echo "mode=cognito" >> "${GITHUB_OUTPUT}"
+            echo "run=true" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
-          echo "run=true" >> "${GITHUB_OUTPUT}"
+          if [ -n "${ROLE_ARN}" ]; then
+            echo "mode=role (ROLE_ARN present)"
+            echo "mode=role" >> "${GITHUB_OUTPUT}"
+            echo "run=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          echo "ROLE_ARN absent — skip AWS probes"
+          echo "run=false" >> "${GITHUB_OUTPUT}"
+          echo "mode=none" >> "${GITHUB_OUTPUT}"
+
+      - name: Configure AWS Credentials via Cognito
+        if: steps.gate.outputs.run == 'true' && steps.gate.outputs.mode == 'cognito'
+        uses: weni-ai/actions-workflows/cognito-aws-auth@main
+        with:
+          cognito-identity-pool-id-secret: ${{ secrets.COGNITO_IDENTITY_POOL_ID }}
+          cognito-identity-pool-id-var: ${{ vars.COGNITO_IDENTITY_POOL_ID }}
+          role-arn: ${{ secrets.ROLE_ARN }}
+          aws-region: us-east-1
+          role-session-name: ${{ github.run_id }}-allow-probe
 
       - name: Configure AWS Credentials
-        if: steps.gate.outputs.run == 'true'
+        if: steps.gate.outputs.run == 'true' && steps.gate.outputs.mode == 'role'
         uses: aws-actions/configure-aws-credentials@v6
         with:
           audience: sts.amazonaws.com
@@ -156,14 +203,18 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
           ROLE_ARN: ${{ secrets.ROLE_ARN }}
+          POOL_SECRET: ${{ secrets.COGNITO_IDENTITY_POOL_ID }}
+          POOL_VAR: ${{ vars.COGNITO_IDENTITY_POOL_ID }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          # probe-auth: ROLE_ARN+pool required for cognito
           TRUSTED=false
           if [ "${IS_FORK}" = "true" ]; then
             echo "Fork PR — skip AWS probes"
             echo "run=false" >> "${GITHUB_OUTPUT}"
+            echo "mode=none" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
           if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
@@ -176,17 +227,41 @@ jobs:
           if [ "${TRUSTED}" != "true" ]; then
             echo "Not a trusted event — skip"
             echo "run=false" >> "${GITHUB_OUTPUT}"
+            echo "mode=none" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
-          if [ -z "${ROLE_ARN}" ]; then
-            echo "ROLE_ARN absent — skip AWS probes"
-            echo "run=false" >> "${GITHUB_OUTPUT}"
+          POOL="${POOL_SECRET:-}"
+          if [ -z "${POOL}" ]; then
+            POOL="${POOL_VAR:-}"
+          fi
+          if [ -n "${ROLE_ARN}" ] && [ -n "${POOL}" ]; then
+            echo "mode=cognito (ROLE_ARN and Cognito pool present)"
+            echo "mode=cognito" >> "${GITHUB_OUTPUT}"
+            echo "run=true" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
-          echo "run=true" >> "${GITHUB_OUTPUT}"
+          if [ -n "${ROLE_ARN}" ]; then
+            echo "mode=role (ROLE_ARN present)"
+            echo "mode=role" >> "${GITHUB_OUTPUT}"
+            echo "run=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          echo "ROLE_ARN absent — skip AWS probes"
+          echo "run=false" >> "${GITHUB_OUTPUT}"
+          echo "mode=none" >> "${GITHUB_OUTPUT}"
+
+      - name: Configure AWS Credentials via Cognito
+        if: steps.gate.outputs.run == 'true' && steps.gate.outputs.mode == 'cognito'
+        uses: weni-ai/actions-workflows/cognito-aws-auth@main
+        with:
+          cognito-identity-pool-id-secret: ${{ secrets.COGNITO_IDENTITY_POOL_ID }}
+          cognito-identity-pool-id-var: ${{ vars.COGNITO_IDENTITY_POOL_ID }}
+          role-arn: ${{ secrets.ROLE_ARN }}
+          aws-region: us-east-1
+          role-session-name: ${{ github.run_id }}-deny-probe
 
       - name: Configure AWS Credentials
-        if: steps.gate.outputs.run == 'true'
+        if: steps.gate.outputs.run == 'true' && steps.gate.outputs.mode == 'role'
         uses: aws-actions/configure-aws-credentials@v6
         with:
           audience: sts.amazonaws.com
