@@ -69,6 +69,32 @@ jobs:
           grep -q 'SSM soft-fail' .github/workflows/reusable-workflow.yaml
           grep -q 'password-gated-on-username' .github/workflows/reusable-workflow.yaml
 
+          # Buildx Hub credential clear (004-fix-buildx-hub-auth): each
+          # setup-buildx-action must be preceded by Clear Docker Hub credentials
+          clear_count=$(grep -c 'Clear Docker Hub credentials' .github/workflows/reusable-workflow.yaml)
+          buildx_count=$(grep -c 'uses: docker/setup-buildx-action' .github/workflows/reusable-workflow.yaml)
+          test "${clear_count}" -eq "${buildx_count}"
+          test "${clear_count}" -ge 2
+          awk '
+            /name: Clear Docker Hub credentials/ { clear=1; next }
+            /uses: docker\/setup-buildx-action/ {
+              if (!clear) { print "Buildx without prior Hub clear"; exit 1 }
+              clear=0
+            }
+          ' .github/workflows/reusable-workflow.yaml
+
+          lambda_clear=$(grep -c 'Clear Docker Hub credentials' .github/workflows/build-lambda.yaml)
+          lambda_buildx=$(grep -c 'uses: docker/setup-buildx-action' .github/workflows/build-lambda.yaml)
+          test "${lambda_clear}" -eq "${lambda_buildx}"
+          test "${lambda_clear}" -ge 2
+          awk '
+            /name: Clear Docker Hub credentials/ { clear=1; next }
+            /uses: docker\/setup-buildx-action/ {
+              if (!clear) { print "Buildx without prior Hub clear"; exit 1 }
+              clear=0
+            }
+          ' .github/workflows/build-lambda.yaml
+
   dry-run-local:
     name: Local dry-run against fixtures
     needs:

@@ -666,6 +666,10 @@ jobs:
         uses: docker/setup-qemu-action@v3
         if: matrix.platform != 'linux/amd64' && matrix.runner == 'ubuntu-latest'
 
+      # Avoid Docker Hub auth flakes when pulling moby/buildkit (anonymous pull).
+      - name: Clear Docker Hub credentials
+        run: docker logout || true
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -904,6 +908,10 @@ jobs:
           path: ${{ runner.temp }}/digests
           pattern: ${{ needs.setup.outputs.digests_prefix }}-${{ steps.meta.outputs.version }}-*
           merge-multiple: true
+
+      # Avoid Docker Hub auth flakes when pulling moby/buildkit (anonymous pull).
+      - name: Clear Docker Hub credentials
+        run: docker logout || true
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
