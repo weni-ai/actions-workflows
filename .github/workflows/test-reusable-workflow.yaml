@@ -95,6 +95,14 @@ jobs:
             }
           ' .github/workflows/build-lambda.yaml
 
+          # Alpine via ECR Public (005-fix-alpine-ecr-hub429): no Hub alpine bases;
+          # secret-output CI must exercise the checkout action, not @main
+          ! grep -R --include='Dockerfile*' -nE '^FROM[[:space:]]+alpine:' .
+          grep -q 'public.ecr.aws/docker/library/alpine' secret-output/Dockerfile
+          grep -q 'public.ecr.aws/docker/library/alpine' build-and-update/test/Dockerfile
+          grep -q 'uses: ./secret-output' .github/workflows/test-secret-output.yaml
+          ! grep -q 'secret-output@main' .github/workflows/test-secret-output.yaml
+
   dry-run-local:
     name: Local dry-run against fixtures
     needs:
