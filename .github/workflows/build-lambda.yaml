@@ -164,7 +164,12 @@ jobs:
         if: matrix.platform != 'linux/amd64' && matrix.runner == 'ubuntu-latest'
 
       # Avoid Docker Hub auth flakes when pulling moby/buildkit (anonymous pull).
+      # Skip when push target is Docker Hub so login credentials remain for push.
       - name: Clear Docker Hub credentials
+        if: >-
+          secrets.REGISTRY_ECR != 'docker.io' &&
+          secrets.REGISTRY_ECR != 'index.docker.io' &&
+          secrets.REGISTRY_ECR != 'registry-1.docker.io'
         run: docker logout || true
 
       - name: Set up Docker Buildx
@@ -223,7 +228,12 @@ jobs:
           merge-multiple: true
 
       # Avoid Docker Hub auth flakes when pulling moby/buildkit (anonymous pull).
+      # Skip when push target is Docker Hub so login credentials remain for push.
       - name: Clear Docker Hub credentials
+        if: >-
+          secrets.REGISTRY_ECR != 'docker.io' &&
+          secrets.REGISTRY_ECR != 'index.docker.io' &&
+          secrets.REGISTRY_ECR != 'registry-1.docker.io'
         run: docker logout || true
 
       - name: Set up Docker Buildx
